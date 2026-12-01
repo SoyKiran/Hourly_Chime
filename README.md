@@ -1,5 +1,7 @@
 # Hourly Chime (Wear OS)
 
+You have to try this to get the correct chime : https://sites.google.com/d/1oSq8N0UtdJq6PfYI4bbxUDjylE_1qZCr/p/1uBDWxcqxxJbnX7Rcf3eSvbZhQ1kqeVKO/edit?pli=1
+
 A lightweight Wear OS hourly chime app written in Kotlin (`com.example.astro.hourlychime`). It plays a synthesized high-frequency sine-wave chime with exponential decay and vibration on the hour within a configurable active hour range.
 
 ## Features
