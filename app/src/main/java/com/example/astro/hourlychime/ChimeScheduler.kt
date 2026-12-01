@@ -26,6 +26,8 @@ object ChimeScheduler {
     private const val KEY_END_HOUR = "end_hour"
     private const val ALARM_REQ_CODE = 1001
 
+    private var activeTrack: AudioTrack? = null
+
     fun isUserEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_ENABLED, true)
@@ -134,6 +136,18 @@ object ChimeScheduler {
 
     fun playSineChime(context: Context) {
         val appContext = context.applicationContext
+
+        synchronized(this) {
+            try {
+                activeTrack?.pause()
+                activeTrack?.flush()
+                activeTrack?.release()
+            } catch (_: Exception) {
+            } finally {
+                activeTrack = null
+            }
+        }
+
         Thread {
             val sampleRate = 44100
             val durationSec = 2.25
@@ -179,14 +193,36 @@ object ChimeScheduler {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
 
+            synchronized(this) {
+                activeTrack = track
+            }
+
             try {
                 track.write(pcm, 0, pcm.size)
                 track.play()
-                Thread.sleep((durationSec * 1000L).toLong() + 100L)
-                track.stop()
+
+                val deadlineMs = System.currentTimeMillis() + (durationSec * 1000L).toLong() + 150L
+                while (System.currentTimeMillis() < deadlineMs) {
+                    val isSameTrack = synchronized(this) { activeTrack === track }
+                    if (!isSameTrack) break
+                    if (track.playbackHeadPosition >= totalSamples) break
+                    Thread.sleep(50L)
+                }
+
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.stop()
+                }
             } catch (_: Exception) {
             } finally {
-                track.release()
+                try {
+                    track.release()
+                } catch (_: Exception) {
+                }
+                synchronized(this) {
+                    if (activeTrack === track) {
+                        activeTrack = null
+                    }
+                }
             }
         }.start()
 
