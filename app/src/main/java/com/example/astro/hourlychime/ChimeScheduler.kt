@@ -73,6 +73,12 @@ object ChimeScheduler {
         }
     }
 
+    fun getChimeRepeatCount(hourOfDay: Int): Int = when (hourOfDay) {
+        0 -> 3  // 00:00 -> 3 kere
+        12 -> 2 // 12:00 -> 2 kere
+        else -> 1
+    }
+
     fun getBatteryPercent(context: Context): Int {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -134,8 +140,11 @@ object ChimeScheduler {
         alarmManager.cancel(pi)
     }
 
-    fun playSineChime(context: Context) {
+    fun playSineChime(context: Context, repeatCount: Int = 1) {
         val appContext = context.applicationContext
+        val count = repeatCount.coerceAtLeast(1)
+        val durationSec = 2.25
+        val gapBetweenChimesMs = 350L
 
         synchronized(this) {
             try {
@@ -150,7 +159,6 @@ object ChimeScheduler {
 
         Thread {
             val sampleRate = 44100
-            val durationSec = 2.25
             val totalSamples = (sampleRate * durationSec).toInt()
             val pcm = ShortArray(totalSamples)
 
@@ -186,41 +194,55 @@ object ChimeScheduler {
                 AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             )
 
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferSize)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .build()
+            for (rep in 0 until count) {
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
 
-            synchronized(this) {
-                activeTrack = track
-            }
-
-            try {
-                track.write(pcm, 0, pcm.size)
-                track.play()
-
-                val deadlineMs = System.currentTimeMillis() + (durationSec * 1000L).toLong() + 150L
-                while (System.currentTimeMillis() < deadlineMs) {
-                    val isSameTrack = synchronized(this) { activeTrack === track }
-                    if (!isSameTrack) break
-                    if (track.playbackHeadPosition >= totalSamples) break
-                    Thread.sleep(50L)
-                }
-
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.stop()
-                }
-            } catch (_: Exception) {
-            } finally {
-                try {
-                    track.release()
-                } catch (_: Exception) {
-                }
                 synchronized(this) {
-                    if (activeTrack === track) {
-                        activeTrack = null
+                    activeTrack = track
+                }
+
+                try {
+                    track.write(pcm, 0, pcm.size)
+                    track.play()
+
+                    val deadlineMs = System.currentTimeMillis() + (durationSec * 1000L).toLong() + 150L
+                    while (System.currentTimeMillis() < deadlineMs) {
+                        val isSameTrack = synchronized(this) { activeTrack === track }
+                        if (!isSameTrack) break
+                        if (track.playbackHeadPosition >= totalSamples) break
+                        Thread.sleep(50L)
+                    }
+
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.stop()
+                    }
+                } catch (_: Exception) {
+                    break
+                } finally {
+                    try {
+                        track.release()
+                    } catch (_: Exception) {
+                    }
+                    synchronized(this) {
+                        if (activeTrack === track) {
+                            activeTrack = null
+                        }
+                    }
+                }
+
+                val stillCurrent = synchronized(this) { activeTrack == null }
+                if (!stillCurrent) break
+
+                if (rep < count - 1) {
+                    try {
+                        Thread.sleep(gapBetweenChimesMs)
+                    } catch (_: InterruptedException) {
+                        break
                     }
                 }
             }
@@ -235,16 +257,34 @@ object ChimeScheduler {
         }
 
         vibrator?.let {
+            val singlePulse = longArrayOf(0, 100, 80, 100)
+            val fullPattern = if (count <= 1) {
+                singlePulse
+            } else {
+                val pauseMs = (durationSec * 1000L).toLong() + gapBetweenChimesMs - 280L
+                val list = ArrayList<Long>()
+                for (rep in 0 until count) {
+                    if (rep == 0) {
+                        list.add(0L)
+                    } else {
+                        list.add(pauseMs.coerceAtLeast(150L))
+                    }
+                    list.add(100L)
+                    list.add(80L)
+                    list.add(100L)
+                }
+                list.toLongArray()
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val pattern = longArrayOf(0, 100, 80, 100)
                 val vAttrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
-                it.vibrate(VibrationEffect.createWaveform(pattern, -1), vAttrs)
+                it.vibrate(VibrationEffect.createWaveform(fullPattern, -1), vAttrs)
             } else {
                 @Suppress("DEPRECATION")
-                it.vibrate(longArrayOf(0, 100, 80, 100), -1)
+                it.vibrate(fullPattern, -1)
             }
         }
     }
@@ -258,8 +298,11 @@ class ChimeAlarmReceiver : BroadcastReceiver() {
             ChimeScheduler.evaluateAndSync(context, pct)
             return
         }
-        if (ChimeScheduler.isWithinActiveHours(context)) {
-            ChimeScheduler.playSineChime(context)
+        val hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val isSpecialHour = hourOfDay == 0 || hourOfDay == 12
+        if (isSpecialHour || ChimeScheduler.isWithinActiveHours(context, hourOfDay)) {
+            val repeatCount = ChimeScheduler.getChimeRepeatCount(hourOfDay)
+            ChimeScheduler.playSineChime(context, repeatCount)
         }
         ChimeScheduler.scheduleNextHour(context)
     }
